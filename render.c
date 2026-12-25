@@ -2993,12 +2993,10 @@ render_csd(struct terminal *term)
 static void
 render_scrollback_position(struct terminal *term)
 {
-    if (term->conf->scrollback.indicator.position == SCROLLBACK_INDICATOR_POSITION_NONE)
-        return;
-
     struct wl_window *win = term->window;
 
-    if (term->grid->view == term->grid->offset) {
+    struct rect track, thumb;
+    if (!term_scrollbar_rects(term, &track, &thumb)) {
         if (win->scrollback_indicator.surface.surf != NULL)
             wayl_win_subsurface_destroy(&win->scrollback_indicator);
         return;
@@ -3016,105 +3014,15 @@ render_scrollback_position(struct terminal *term)
     xassert(win->scrollback_indicator.surface.surf != NULL);
     xassert(win->scrollback_indicator.sub != NULL);
 
-    /* Find absolute row number of the scrollback start */
-    int scrollback_start = term->grid->offset + term->rows;
-    int empty_rows = 0;
-    while (term->grid->rows[scrollback_start & (term->grid->num_rows - 1)] == NULL) {
-        scrollback_start++;
-        empty_rows++;
-    }
-
-    /* Rebase viewport against scrollback start (so that 0 is at
-     * the beginning of the scrollback) */
-    int rebased_view = term->grid->view - scrollback_start + term->grid->num_rows;
-    rebased_view &= term->grid->num_rows - 1;
-
-    /* How much of the scrollback is actually used? */
-    int populated_rows = term->grid->num_rows - empty_rows;
-    xassert(populated_rows > 0);
-    xassert(populated_rows <= term->grid->num_rows);
-
-    /*
-     * How far down in the scrollback we are.
-     *
-     *    0% -> at the beginning of the scrollback
-     *  100% -> at the bottom, i.e. where new lines are inserted
-     */
-    double percent =
-        rebased_view + term->rows == populated_rows
-        ? 1.0
-        : (double)rebased_view / (populated_rows - term->rows);
-
-    char32_t _text[64];
-    const char32_t *text = _text;
-    int cell_count = 0;
-
-    /* *What* to render */
-    switch (term->conf->scrollback.indicator.format) {
-    case SCROLLBACK_INDICATOR_FORMAT_PERCENTAGE: {
-        char percent_str[8];
-        snprintf(percent_str, sizeof(percent_str), "%u%%", (int)(100 * percent));
-        mbstoc32(_text, percent_str, ALEN(_text));
-        cell_count = 3;
-        break;
-    }
-
-    case SCROLLBACK_INDICATOR_FORMAT_LINENO: {
-        char lineno_str[64];
-        snprintf(lineno_str, sizeof(lineno_str), "%d", rebased_view + 1);
-        mbstoc32(_text, lineno_str, ALEN(_text));
-        cell_count = (int)ceilf(log10f(term->grid->num_rows));
-        break;
-    }
-
-    case SCROLLBACK_INDICATOR_FORMAT_TEXT:
-        text = term->conf->scrollback.indicator.text;
-        cell_count = c32len(text);
-        break;
-    }
-
     const float scale = term->scale;
-    const int margin = (int)roundf(3. * scale);
+    int width = track.width;
+    int height = track.height;
 
-    int width = margin + cell_count * term->cell_width + margin;
-    int height = margin + term->cell_height + margin;
-
+    /* wayl_surface_scale() requires dimensions aligned to the scale */
     width = roundf(scale * ceilf(width / scale));
     height = roundf(scale * ceilf(height / scale));
 
-    /* *Where* to render - parent relative coordinates */
-    int surf_top = 0;
-    switch (term->conf->scrollback.indicator.position) {
-    case SCROLLBACK_INDICATOR_POSITION_NONE:
-        BUG("Invalid scrollback indicator position type");
-        return;
-
-    case SCROLLBACK_INDICATOR_POSITION_FIXED:
-        surf_top = term->cell_height - margin;
-        break;
-
-    case SCROLLBACK_INDICATOR_POSITION_RELATIVE: {
-        int lines = term->rows - 2;  /* Avoid using first and last rows */
-        if (term->is_searching) {
-            /* Make sure we don't collide with the scrollback search box */
-            lines--;
-        }
-
-        lines = max(lines, 0);
-
-        int pixels = max(lines * term->cell_height - height + 2 * margin, 0);
-        surf_top = term->cell_height - margin + (int)(percent * pixels);
-        break;
-    }
-    }
-
-    int x = term->width - margin - width;
-    int y = term->margins.top + surf_top;
-
-    x = roundf(scale * ceilf(x / scale));
-    y = roundf(scale * ceilf(y / scale));
-
-    if (y + height > term->height) {
+    if (track.y + height > term->height) {
         wl_surface_attach(win->scrollback_indicator.surface.surf, NULL, 0, 0);
         wl_surface_commit(win->scrollback_indicator.surface.surf);
         return;
@@ -3124,21 +3032,49 @@ render_scrollback_position(struct terminal *term)
     struct buffer *buf = shm_get_buffer(chain, width, height);
 
     wl_subsurface_set_position(
-        win->scrollback_indicator.sub, roundf(x / scale), roundf(y / scale));
+        win->scrollback_indicator.sub,
+        roundf(track.x / scale), roundf(track.y / scale));
 
-    uint32_t fg = term->colors.table[0];
+    /* fg = thumb, bg = track (same keys as the old indicator).
+     *
+     * Note: the old indicator used these as *text* colors. A solid
+     * thumb needs contrast against the grid, so the default thumb is
+     * the terminal's default foreground (light on dark themes), not
+     * ANSI black (table[0]) which would be invisible.
+     */
+    uint32_t fg = term->colors.fg;
     uint32_t bg = term->colors.table[8 + 4];
     if (term->conf->colors_dark.use_custom.scrollback_indicator) {
         fg = term->conf->colors_dark.scrollback_indicator.fg;
         bg = term->conf->colors_dark.scrollback_indicator.bg;
     }
 
-    render_osd(
-        term,
-        &win->scrollback_indicator,
-        term->fonts[0], buf, text,
-        fg, 0xffu << 24 | bg,
-        width - margin - c32len(text) * term->cell_width);
+    const bool gamma_correct = wayl_do_linear_blending(term->wl, term->conf);
+
+    /* Subtle translucent track, opaque high-contrast thumb */
+    const pixman_color_t track_color =
+        color_hex_to_pixman_with_alpha(bg, 0x6000, gamma_correct);
+    const pixman_color_t thumb_color =
+        color_hex_to_pixman_with_alpha(fg, 0xffff, gamma_correct);
+
+    pixman_image_fill_rectangles(
+        PIXMAN_OP_SRC, buf->pix[0], &track_color, 1,
+        &(pixman_rectangle16_t){0, 0, buf->width, buf->height});
+
+    pixman_image_fill_rectangles(
+        PIXMAN_OP_SRC, buf->pix[0], &thumb_color, 1,
+        &(pixman_rectangle16_t){
+            thumb.x - track.x, thumb.y - track.y,
+            thumb.width, thumb.height});
+
+    quirk_weston_subsurface_desync_on(win->scrollback_indicator.sub);
+    wayl_surface_scale(
+        term->window, &win->scrollback_indicator.surface, buf, term->scale);
+    wl_surface_attach(win->scrollback_indicator.surface.surf, buf->wl_buf, 0, 0);
+    wl_surface_damage_buffer(
+        win->scrollback_indicator.surface.surf, 0, 0, buf->width, buf->height);
+    wl_surface_commit(win->scrollback_indicator.surface.surf);
+    quirk_weston_subsurface_desync_off(win->scrollback_indicator.sub);
 }
 
 static void

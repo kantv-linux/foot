@@ -3561,7 +3561,7 @@ config_load(struct config *conf, const char *conf_path,
         .gamma_correct = false,
         .uppercase_regex_insert = true,
         .security = {
-            .osc52 = OSC52_ENABLED,
+            .osc52 = OSC52_COPY_ENABLED,
         },
         .bell = {
             .urgent = false,

@@ -3288,6 +3288,116 @@ term_reset_view(struct terminal *term)
     term_damage_view(term);
 }
 
+/*
+ * Scrollbar geometry (track + thumb), in main-surface pixel
+ * coordinates (i.e. the same space as seat->mouse.x/y).
+ *
+ * Returns false when the scrollbar is not visible (disabled).
+ *
+ * The track is persistent (Ubuntu-style): it is shown even at the
+ * live view, with the thumb at the bottom, so the user can grab it
+ * and drag up into the scrollback history.
+ */
+bool
+term_scrollbar_rects(const struct terminal *term, struct rect *track,
+                     struct rect *thumb)
+{
+    if (term->conf->scrollback.indicator.position
+        == SCROLLBACK_INDICATOR_POSITION_NONE)
+    {
+        return false;
+    }
+
+    const float scale = term->scale;
+    const int margin = (int)roundf(3. * scale);
+
+    /* Thin bar, but wide enough to grab comfortably */
+    int track_width = max((int)roundf(5. * scale), 12);
+
+    /* Keep clear of the first and last rows; also of the search box */
+    int top = term->margins.top + term->cell_height;
+    int bottom = term->margins.top + (term->rows - 1) * term->cell_height;
+
+    if (term->is_searching) {
+        /*
+         * Search box is a row of cells at the bottom of the window;
+         * see render_search_box().
+         */
+        const int search_height = 2 * margin + term->cell_height;
+        const int search_top = term->height - margin - search_height;
+        bottom = min(bottom, search_top - margin);
+    }
+
+    if (bottom - top < 2)
+        return false;
+
+    /* Align to scale boundaries (fractional scaling requires this) */
+    track_width = roundf(scale * ceilf(track_width / scale));
+    top = roundf(scale * ceilf(top / scale));
+
+    track->x = term->width - margin - track_width;
+    track->y = top;
+    track->width = track_width;
+    track->height = bottom - top;
+
+    const struct grid *grid = term->grid;
+    const int sb_start = grid_sb_start_ignore_uninitialized(grid, term->rows);
+    const int view_rel =
+        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, grid->view);
+    const int offset_rel =
+        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, grid->offset);
+
+    /* Content = scrollback history above the screen + the screen itself */
+    const int total_rows = max(offset_rel + term->rows, term->rows);
+    int thumb_height = (int)((int64_t)track->height * term->rows / total_rows);
+    const int min_thumb = max((int)roundf(4. * scale), 16);
+    thumb_height = max(thumb_height, min(min_thumb, track->height));
+    thumb_height = min(thumb_height, track->height);
+
+    const int travel = track->height - thumb_height;
+    const int thumb_ofs = offset_rel > 0
+        ? (int)((int64_t)travel * view_rel / offset_rel)
+        : 0;
+
+    thumb->x = track->x;
+    thumb->y = track->y + max(0, min(thumb_ofs, travel));
+    thumb->width = track->width;
+    thumb->height = thumb_height;
+    return true;
+}
+
+/*
+ * Map a y coordinate (desired thumb *top*) to a grid view row.
+ * Clamped to [sb_start, offset] (i.e. oldest history .. live view).
+ */
+int
+term_scrollbar_view_from_y(const struct terminal *term, int y)
+{
+    struct rect track, thumb;
+    if (!term_scrollbar_rects(term, &track, &thumb))
+        return term->grid->view;
+
+    const int travel = track.height - thumb.height;
+    if (travel <= 0)
+        return term->grid->view;
+
+    const struct grid *grid = term->grid;
+    const int sb_start = grid_sb_start_ignore_uninitialized(grid, term->rows);
+    const int offset_rel =
+        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, grid->offset);
+
+    const int rel_y = y - track.y;
+    int view_rel;
+    if (rel_y <= 0)
+        view_rel = 0;
+    else if (rel_y >= travel)
+        view_rel = offset_rel;
+    else
+        view_rel = (int)((int64_t)offset_rel * rel_y / travel);
+
+    return grid_row_sb_to_abs_precalc_sb_start(grid, sb_start, view_rel);
+}
+
 void
 term_save_cursor(struct terminal *term)
 {
@@ -3651,12 +3761,24 @@ term_xcursor_update_for_seat(struct terminal *term, struct seat *seat)
             shape = CURSOR_SHAPE_CUSTOM;
         }
 
-        else if (term_mouse_grabbed(term, seat)) {
-            shape = CURSOR_SHAPE_TEXT;
-        }
+        else {
+            struct rect track, thumb;
+            if (term_scrollbar_rects(term, &track, &thumb) &&
+                seat->mouse.x >= track.x &&
+                seat->mouse.x < track.x + track.width &&
+                seat->mouse.y >= track.y &&
+                seat->mouse.y < track.y + track.height)
+            {
+                /* Over the scrollbar: switch away from the I-beam */
+                shape = CURSOR_SHAPE_LEFT_PTR;
+            }
 
-        else
-            shape = CURSOR_SHAPE_LEFT_PTR;
+            else if (term_mouse_grabbed(term, seat))
+                shape = CURSOR_SHAPE_TEXT;
+
+            else
+                shape = CURSOR_SHAPE_LEFT_PTR;
+        }
         break;
 
     case TERM_SURF_TITLE:
@@ -4469,6 +4591,10 @@ enum term_surface
 term_surface_kind(const struct terminal *term, const struct wl_surface *surface)
 {
     if (likely(surface == term->window->surface.surf))
+        return TERM_SURF_GRID;
+    /* Scrollback indicator is a pass-through subsurface; some
+     * compositors still report it on enter. Treat as grid. */
+    else if (surface == term->window->scrollback_indicator.surface.surf)
         return TERM_SURF_GRID;
     else if (surface == term->window->csd.surface[CSD_SURF_TITLE].surface.surf)
         return TERM_SURF_TITLE;

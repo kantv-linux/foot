@@ -2411,6 +2411,8 @@ mouse_button_state_reset(struct seat *seat)
     seat->mouse.count = 0;
     seat->mouse.last_released_button = 0;
     memset(&seat->mouse.last_time, 0, sizeof(seat->mouse.last_time));
+    seat->mouse.scrollbar_dragging = false;
+    seat->mouse.scrollbar_grab_ofs = 0;
 }
 
  void
@@ -2435,6 +2437,109 @@ mouse_coord_pixel_to_cell(struct seat *seat, const struct terminal *term,
         seat->mouse.row = term->rows - 1;
     else
         seat->mouse.row = (y - term->margins.top) / term->cell_height;
+}
+
+/*
+ * Scrollbar lives on the main surface (the indicator subsurface is
+ * click-through). Hit-test in main-surface pixel coordinates.
+ */
+static bool
+scrollbar_hit_test(const struct terminal *term, int x, int y,
+                   struct rect *track, struct rect *thumb)
+{
+    if (!term_scrollbar_rects(term, track, thumb))
+        return false;
+
+    /* Slightly expand the hit region horizontally */
+    const int pad = (int)roundf(2. * term->scale);
+    return x >= track->x - pad &&
+           x < track->x + track->width + pad &&
+           y >= track->y &&
+           y < track->y + track->height;
+}
+
+static void
+scrollbar_apply_view(struct terminal *term, int new_view)
+{
+    struct grid *grid = term->grid;
+    const int old_view = grid->view;
+    if (new_view == old_view)
+        return;
+
+    const int sb_start = grid_sb_start_ignore_uninitialized(grid, term->rows);
+    const int old_rel =
+        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, old_view);
+    const int new_rel =
+        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, new_view);
+
+    if (new_rel < old_rel)
+        selection_view_up(term, new_view);
+    else if (new_rel > old_rel)
+        selection_view_down(term, new_view);
+
+    grid->view = new_view;
+    term_damage_view(term);
+    render_refresh_urls(term);
+    render_refresh(term);
+}
+
+/* Returns true if the event was consumed by the scrollbar */
+static bool
+handle_scrollbar_button(struct seat *seat, struct terminal *term,
+                        int button, int state)
+{
+    if (button != BTN_LEFT)
+        return false;
+
+    if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        if (!seat->mouse.scrollbar_dragging)
+            return false;
+        seat->mouse.scrollbar_dragging = false;
+        return true;
+    }
+
+    struct rect track, thumb;
+    if (!scrollbar_hit_test(term, seat->mouse.x, seat->mouse.y, &track, &thumb))
+        return false;
+
+    /* Thumb gets a slightly forgiving hit box (esp. vertically) */
+    const int thumb_pad = (int)roundf(2. * term->scale);
+    if (seat->mouse.x >= thumb.x - thumb_pad &&
+        seat->mouse.x < thumb.x + thumb.width + thumb_pad &&
+        seat->mouse.y >= thumb.y - thumb_pad &&
+        seat->mouse.y < thumb.y + thumb.height + thumb_pad)
+    {
+        int grab = seat->mouse.y - thumb.y;
+        seat->mouse.scrollbar_dragging = true;
+        seat->mouse.scrollbar_grab_ofs =
+            max(0, min(grab, max(thumb.height - 1, 0)));
+        return true;
+    }
+
+    /* Track click: one page toward the clicked side */
+    if (seat->mouse.y < thumb.y)
+        cmd_scrollback_up(term, term->rows);
+    else
+        cmd_scrollback_down(term, term->rows);
+    return true;
+}
+
+/* Returns true if the event was consumed by an active thumb drag */
+static bool
+handle_scrollbar_motion(struct seat *seat, struct terminal *term)
+{
+    if (!seat->mouse.scrollbar_dragging)
+        return false;
+
+    struct rect track, thumb;
+    if (!term_scrollbar_rects(term, &track, &thumb)) {
+        seat->mouse.scrollbar_dragging = false;
+        return true;
+    }
+
+    const int thumb_top = seat->mouse.y - seat->mouse.scrollbar_grab_ofs;
+    scrollbar_apply_view(term, term_scrollbar_view_from_y(term, thumb_top));
+    return true;
 }
 
 static bool
@@ -2701,6 +2806,10 @@ wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
     seat->mouse.y = y;
 
     term_xcursor_update_for_seat(term, seat);
+
+    /* Active thumb drag - consume before surface dispatch */
+    if (handle_scrollbar_motion(seat, term))
+        return;
 
     if (tll_length(seat->mouse.buttons) > 0) {
         const struct button_tracker *tracker = &tll_front(seat->mouse.buttons);
@@ -2973,6 +3082,12 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
     seat->selection_serial = serial;
 
     xassert(term != NULL);
+
+    /* Scrollbar lives on the main surface; handle it before surface
+     * dispatch so we don't depend on active_surface (the indicator is
+     * a subsurface and may not map to TERM_SURF_GRID). */
+    if (handle_scrollbar_button(seat, term, button, state))
+        return;
 
     enum term_surface surf_kind = TERM_SURF_NONE;
     bool send_to_client = false;

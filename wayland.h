@@ -213,6 +213,10 @@ struct seat {
         int last_released_button;
         struct timespec last_time;
 
+        /* Scrollbar thumb drag (see term_scrollbar_rects()) */
+        bool scrollbar_dragging;
+        int scrollbar_grab_ofs;
+
         /* We used a discrete axis event in the current pointer frame */
         double aggregated[2];
         double aggregated_120[2];

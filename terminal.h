@@ -891,6 +891,10 @@ void term_damage_color(struct terminal *term, enum color_source src, int idx);
 
 void term_reset_view(struct terminal *term);
 
+bool term_scrollbar_rects(
+    const struct terminal *term, struct rect *track, struct rect *thumb);
+int term_scrollbar_view_from_y(const struct terminal *term, int y);
+
 void term_damage_scroll(
     struct terminal *term, enum damage_type damage_type,
     struct scroll_region region, int lines);
